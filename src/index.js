@@ -60,7 +60,7 @@ async function runCheck() {
   if (telegramReady) {
     try {
       const chat = await checkTelegramChat({ token, chatId });
-      console.log(`💬 Telegram-чат: ${chat.title || chat.username || chat.id} (${chat.type})`);
+      console.log("💬 Telegram OK");
     } catch (error) {
       telegramReady = false;
       console.error(`❌ Telegram недоступний: ${error.message}`);
@@ -74,7 +74,7 @@ async function runCheck() {
   try {
     for (const target of targets) {
       console.log("\n────────────────────────────────────────");
-      console.log(`🔍 Обробка адреси: ${target.name} (${target.city}, ${target.street}, ${target.house})`);
+      console.log(`🔍 Адреса: ${target.id}`);
 
       try {
         const scheduleData = await getAddressSchedule(target);
