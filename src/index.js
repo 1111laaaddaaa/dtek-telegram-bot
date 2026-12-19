@@ -1,6 +1,16 @@
 import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
 import { getAddressSchedule, closeDtekResources } from "./dtekApi.js";
-import { renderStatusCard } from "./renderer.js";
+import {
+  renderStatusCard,
+  computeOutageIntervals,
+  formatIntervals,
+  getKyivNow,
+  formatDateDisplay,
+  addDaysToIsoDate,
+  buildDateIndex,
+} from "./renderer.js";
 import { buildCaption } from "./caption.js";
 import { sendTelegramNotification, checkTelegramChat } from "./telegram.js";
 
@@ -34,15 +44,95 @@ function parseTargets() {
   });
 }
 
-function createScheduleHash(scheduleData) {
+// Графік однієї доби лише для нашої черги, у вигляді тексту. null — даних ще немає.
+function describeDay(dayData, groups) {
+  if (!dayData) return null;
+  const parts = [];
+  groups.forEach((group, index) => {
+    const hours = dayData[group];
+    if (!hours) return;
+    const { off, maybe } = computeOutageIntervals(hours);
+    let text = off.length ? formatIntervals(off) : "без відключень";
+    if (maybe.length) text += `, можливо ${formatIntervals(maybe)}`;
+    parts.push(groups.length > 1 ? `лінія ${index + 1}: ${text}` : text);
+  });
+  return parts.length ? parts.join("; ") : null;
+}
+
+function buildSnapshot(scheduleData) {
+  const { fact, preset, groups } = scheduleData;
+  const today = getKyivNow().date;
+  const tomorrow = addDaysToIsoDate(today, 1);
+  const dateIndex = fact ? buildDateIndex(fact) : new Map();
+  const dayText = (iso) => describeDay(fact?.data?.[dateIndex.get(iso)], groups);
+  return {
+    today,
+    tomorrow,
+    queue: groups.map((group) => preset?.sch_names?.[group] || group).join(", "),
+    days: { [today]: dayText(today), [tomorrow]: dayText(tomorrow) },
+  };
+}
+
+// Планове відключення за графіком — не новина, а аварійне чи екстрене — так.
+function unplannedOutage(outage) {
+  if (!outage?.reason) return null;
+  return /стабіліз|згідно граф/i.test(outage.reason) ? null : outage;
+}
+
+function createScheduleHash(scheduleData, snapshot) {
   const payload = {
-    groups: scheduleData.groups,
-    data: scheduleData.fact?.data,
-    update: scheduleData.fact?.update,
+    queue: snapshot.queue,
+    days: snapshot.days,
     alertMessage: scheduleData.alertMessage,
-    currentOutage: scheduleData.currentOutage,
+    outage: unplannedOutage(scheduleData.currentOutage),
   };
   return crypto.createHash("sha256").update(JSON.stringify(payload)).digest("hex");
+}
+
+function historyPath(targetId) {
+  const safeId = String(targetId).replace(/[^a-zA-Z0-9_-]/g, "_");
+  return path.resolve("state", `history-${safeId}.json`);
+}
+
+function loadHistory(targetId) {
+  try {
+    return JSON.parse(fs.readFileSync(historyPath(targetId), "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+function saveHistory(targetId, history) {
+  const file = historyPath(targetId);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify(history, null, 2), "utf8");
+}
+
+function escapeHtml(value) {
+  return String(value ?? "").replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+}
+
+function findChanges(previous, snapshot) {
+  if (!previous?.days) return [];
+  const lines = [];
+  if (previous.queue !== snapshot.queue) {
+    lines.push("🔄 <b>Змінилася черга</b>", `було: ${escapeHtml(previous.queue)}`, `стало: <b>${escapeHtml(snapshot.queue)}</b>`);
+  }
+  for (const [iso, label] of [[snapshot.today, "сьогодні"], [snapshot.tomorrow, "завтра"]]) {
+    const before = previous.days[iso] ?? null;
+    const after = snapshot.days[iso];
+    if (before === after) continue;
+    if (before === null) {
+      lines.push(`🆕 <b>З’явився графік на ${label}, ${formatDateDisplay(iso)}</b>`);
+    } else {
+      lines.push(
+        `🔄 <b>Зміни на ${label}, ${formatDateDisplay(iso)}</b>`,
+        `було: ${before}`,
+        `стало: <b>${after ?? "графік зник із сайту"}</b>`
+      );
+    }
+  }
+  return lines;
 }
 
 async function runCheck() {
@@ -78,14 +168,27 @@ async function runCheck() {
 
       try {
         const scheduleData = await getAddressSchedule(target);
-        const scheduleHash = createScheduleHash(scheduleData);
+        const snapshot = buildSnapshot(scheduleData);
+        const scheduleHash = createScheduleHash(scheduleData, snapshot);
+        const previous = loadHistory(target.id);
+        const found = findChanges(previous, snapshot);
+        // Позначка «було / стало» лишається на картці до кінця дня або до наступної зміни.
+        const changes = found.length
+          ? { date: snapshot.today, lines: found }
+          : previous?.changes?.date === snapshot.today
+            ? previous.changes
+            : null;
         const photoPath = await renderStatusCard(target, scheduleData, {
           alertMessage: scheduleData.alertMessage,
           currentOutage: scheduleData.currentOutage,
         });
 
         if (telegramReady) {
-          const caption = buildCaption(target, scheduleData);
+          let caption = buildCaption(target, scheduleData);
+          if (changes) {
+            const withChanges = `${changes.lines.join("\n")}\n\n${caption}`;
+            if (withChanges.length <= 1024) caption = withChanges;
+          }
           await sendTelegramNotification({
             token,
             chatId,
@@ -95,6 +198,8 @@ async function runCheck() {
             caption,
             scheduleHash,
           });
+          // Запам'ятовуємо графік лише після успішного надсилання.
+          saveHistory(target.id, { queue: snapshot.queue, days: snapshot.days, changes });
         } else {
           console.log(`ℹ️ [${target.name}] Telegram вимкнено — картку збережено: ${photoPath}`);
         }
